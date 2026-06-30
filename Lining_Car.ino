@@ -1,3 +1,5 @@
+// this is the first version of Lining car project
+
 #include <math.h>
 
 #define SENS_0 A4  
@@ -5,6 +7,8 @@
 #define SENS_2 A2
 #define SENS_3 A1
 #define SENS_4 A5
+
+
 
 #define MOTORA 1  // left on the direction of car head
 #define MOTORB 0  // right
