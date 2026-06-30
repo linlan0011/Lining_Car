@@ -18,21 +18,19 @@
 #define MOTOR_N3 5
 #define MOTOR_N4 4
 
-#define FIRST_LEVEL_WEIGHT 1.2
+#define FIRST_LEVEL_WEIGHT 1
 #define SECOND_LEVEL_WEIGHT 3
 
 #define BASIC_SPEED_LEFT 130  
 #define BASIC_SPEED_RIGHT 130  
 
-#define KP_CURVE 48
+#define KP_CURVE 42
 #define KD_CURVE 40
-#define KP_STRAIGHT 30
-#define KD_STRAIGHT 20
 
-#define FIRST_CORRECT_SPEED 10
-#define SECOND_CORRECT_SPEED 230
+#define FIRST_CORRECT_SPEED 20
+#define SECOND_CORRECT_SPEED 235
 
-#define EASE_INDEX 0.1
+#define EASE_INDEX 0
 
 int sens[5] = { SENS_0, SENS_1, SENS_2, SENS_3, SENS_4 };
 double sensWeight[5] = { -SECOND_LEVEL_WEIGHT, -FIRST_LEVEL_WEIGHT, 0, FIRST_LEVEL_WEIGHT, SECOND_LEVEL_WEIGHT };
@@ -47,9 +45,7 @@ void setup() {
 }
 
 void loop() {
-
   pidControl();
-
 }
 
 void Init() {
@@ -130,9 +126,6 @@ void pidControl() {
     static int last_status = 0;
 		int activeCount = 0;
 		static double ease = 1;
-    double dynamic_KP = KP_CURVE;
-    double dynamic_KD = KD_CURVE;
-
 
     for (int i = 0; i < 5; i++) {
         if (get_sensor(sens[i])) {
@@ -152,15 +145,7 @@ void pidControl() {
 						derror = 0;
 				}
 
-        if (abs(error) <= FIRST_LEVEL_WEIGHT) { // 判断为直道
-            dynamic_KP = KP_STRAIGHT;
-            dynamic_KD = KD_STRAIGHT;
-        } else {
-            dynamic_KP = KP_CURVE;
-            dynamic_KD = KD_CURVE;
-        }
-
-				double total_val = dynamic_KP * error + dynamic_KD * derror;
+				double total_val = KP_CURVE * error + KD_CURVE * derror;
 
 				if (last_status == 1) ease = EASE_INDEX;
 				else ease = min(1.0, ease + 0.02);
