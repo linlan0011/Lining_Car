@@ -379,3 +379,109 @@
 ### 回滚方式（修改 6）
 
 - 删除 `OUTER_TURN_DELAY_MS` / `INNER_TURN_DELAY_MS` 宏，`loop()` 中恢复为 `delay(10)` / `delay(5)` 字面量。
+
+## 2026-06-09
+
+### 修改 1：分离真实外侧状态与丢线保持状态
+
+- 新增两个虚拟丢线状态：
+  - `STATE_LOST_LEFT`
+  - `STATE_LOST_RIGHT`
+- 真实最外侧传感器编码仍保留原含义：
+  - `0b01111`：真实左外侧压线
+  - `0b11110`：真实右外侧压线
+- 全丢线 `0b11111` 且 `is_out_of_track == true` 时：
+  - 若上次状态属于左侧方向，改写为 `STATE_LOST_LEFT`。
+  - 若上次状态属于右侧方向，改写为 `STATE_LOST_RIGHT`。
+  - 连续丢线时 `last_state` 会继续保存虚拟丢线状态，从而保持回拉方向。
+- `switch (state)` 中新增虚拟丢线状态对应误差：
+  - `STATE_LOST_LEFT -> -ERROR_D`
+  - `STATE_LOST_RIGHT -> ERROR_D`
+- 新增 `is_left_state()` / `is_right_state()`，统一判断真实边缘状态和虚拟丢线状态的方向。
+- `T/G` 延时标志仍只对真实外侧/次外侧编码置位，不对虚拟丢线状态触发额外延时。
+- 目的：把“真实外侧传感器压线”和“已经全丢线但沿用方向”从编码上区分开，避免两种状态共用同一个外侧编码，同时保留连续丢线时方向保持能力。
+
+### 回滚方式
+
+- 删除 `STATE_LOST_LEFT` / `STATE_LOST_RIGHT`。
+- 删除 `is_left_state()` / `is_right_state()`。
+- 删除 `switch` 中的虚拟丢线状态分支。
+- 全丢线时恢复为 `state = last_state`。
+
+### 修改 2：丢线状态使用独立误差与动态基速参数
+
+- 新增虚拟丢线状态专用误差宏：
+  - `ERROR_E`
+- 新增虚拟丢线状态专用动态基速宏：
+  - `M_LOST`
+- 当前默认值保持行为不变：
+  - `ERROR_E` 默认等于 `ERROR_D`
+  - `M_LOST` 默认等于 `M_OUTER`
+- `switch (state)` 中将虚拟丢线状态改为使用独立参数：
+  - `STATE_LOST_LEFT -> -ERROR_E, M_LOST`
+  - `STATE_LOST_RIGHT -> ERROR_E, M_LOST`
+- 目的：把“真实最外侧传感器压线”和“全丢线后的方向保持”在参数上彻底分开。后续可以单独增大/减小丢线回拉强度或降低丢线时基速，而不影响真实外侧传感器刚压线时的控制。
+
+### 回滚方式
+
+- 删除 `ERROR_E` 与 `M_LOST` 宏。
+- 将 `STATE_LOST_LEFT` / `STATE_LOST_RIGHT` 的 `switch` 分支恢复为使用 `ERROR_D` 与 `M_OUTER`。
+
+### 修改 3：次外侧转向延时降为 0ms
+
+- 将 `INNER_TURN_DELAY_MS` 调整为 `0`。
+- 当前转向延时参数为：
+  - `OUTER_TURN_DELAY_MS 15`
+  - `INNER_TURN_DELAY_MS 0`
+- 作用对象：
+  - `0b00111`：左侧次外侧压线
+  - `0b11100`：右侧次外侧压线
+- 目的：直道高速冲向弯道时，次外侧状态通常出现在最外侧状态之前。取消次外侧阻塞延时，可以提高进入弯道阶段的采样频率，减少程序错过真实最外侧 `0b01111` / `0b11110` 的概率，从而让后续全丢线判断更快触发。
+- 保留最外侧 `OUTER_TURN_DELAY_MS 15`，用于在已经明确到达最外侧后继续给车留出转向保持时间。
+
+### 回滚方式
+
+- 将 `INNER_TURN_DELAY_MS` 从 `0` 恢复为调整前的值。
+
+## 2026-06-10
+
+### 修改 1：同步记录当前 5.0 参数与丢线判定现状
+
+- 本次只读取当前 `Lining_Car_5.0.ino` 并补充日志，不修改控制代码。
+- 当前误差参数为：
+  - `ERROR_A 2`
+  - `ERROR_B 4`
+  - `ERROR_C 5`
+  - `ERROR_D 6.8`
+  - `ERROR_E 6.3`
+- 当前速度与 PD 参数为：
+  - `BASIC_SPEED 120`
+  - `KP_CURVE 15`
+  - `KD_CURVE 25`
+- 当前转向延时参数为：
+  - `OUTER_TURN_DELAY_MS 10`
+  - `INNER_TURN_DELAY_MS 0`
+  - `BASIC_DELAY_MS 0`
+- 当前动态基速参数为：
+  - `M_CENTER 10`
+  - `M_INNER 0`
+  - `M_OUTER 0`
+  - `M_LOST 0`
+- 丢线判定条件已进一步放宽：
+  - 左侧：`prev_last_state` 为 `0b01111` / `0b00111` / `0b10111`，且 `last_state` 为 `0b01111` / `0b00111` 时，判定 `is_out_of_track = true`。
+  - 右侧：`prev_last_state` 为 `0b11110` / `0b11100` / `0b11101`，且 `last_state` 为 `0b11110` / `0b11100` 时，判定 `is_out_of_track = true`。
+- 当前虚拟丢线状态已经使用独立参数：
+  - `STATE_LOST_LEFT -> -ERROR_E, M_LOST`
+  - `STATE_LOST_RIGHT -> ERROR_E, M_LOST`
+
+### 影响记录
+
+- `INNER_TURN_DELAY_MS 0` 与更宽的丢线判定一起，目标是减少直道冲弯时漏采最外侧状态导致的丢线触发慢。
+- `KD_CURVE 25` 明显偏高，出弯回直道时误差跳变会放大 D 项，存在直道震荡和反向过冲风险。
+- `BASIC_SPEED 120` 与 `M_CENTER 10` 叠加后，居中直道实际基础速度为 `130`，出弯回中时会有速度跃迁。
+- `ERROR_E 6.3` 小于 `ERROR_D 6.8`，表示丢线保持状态的回拉误差略小于真实最外侧压线状态。
+
+### 回滚方式
+
+- 按需要将参数恢复到上一条日志记录值。
+- 若需要回滚丢线判定放宽，将 `last_state` 条件恢复为只接受真实最外侧 `0b01111` / `0b11110`。

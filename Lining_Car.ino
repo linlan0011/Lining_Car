@@ -19,26 +19,32 @@
 
 // 误差四级梯度 a<b<c<d，由 3.0 权重体系派生（不用例程的 2.3/5.5/9.5/10.3）
 // a = 次内侧(最接近中线)，d = 最外侧；保证 |error| 由外到内递减、单调递增
-#define ERROR_A 1.3         
-#define ERROR_B 2     
-#define ERROR_C 5        
-#define ERROR_D 5.8     
+#define ERROR_A 2       
+#define ERROR_B 4     
+#define ERROR_C 6        
+#define ERROR_D 8  
+#define ERROR_E 8.6
 
-#define BASIC_SPEED 110 // 100 
+#define BASIC_SPEED 130  
 
 #define KP_CURVE 15
-#define KD_CURVE 7
+#define KD_CURVE 10
 
 // 转向延时（对应例程 T/G 机制）：命中最外侧/次外侧编码时额外延时，留出转向时间
 #define BASIC_DELAY_MS 0        // 基础延时
-#define OUTER_TURN_DELAY_MS 10   // 最外侧（T 命中）额外延时
-#define INNER_TURN_DELAY_MS 10    // 次外侧（G 命中）额外延时
+#define OUTER_TURN_DELAY_MS 50  // 最外侧（T 命中）额外延时
+#define INNER_TURN_DELAY_MS 20    // 次外侧（G 命中）额外延时
 
 // 动态基速 m（对应例程 m）：居中(直道)给高基速、越偏外(弯道)给低基速
 // 以 0 为基准的增量，叠加到 BASIC_SPEED 上
 #define M_CENTER 10   // 0b11011 居中，直道最快
 #define M_INNER  0   // 次内侧 0b10011 / 0b11001
 #define M_OUTER  0    // 其余偏外编码
+#define M_LOST 0
+
+// 虚拟丢线状态：与真实 5 位传感器编码分离，只在全丢线后保持回拉方向
+#define STATE_LOST_LEFT  0b100000
+#define STATE_LOST_RIGHT 0b100001
 
 int sens[5] = { SENS_4, SENS_3, SENS_2, SENS_1, SENS_0 };
 
@@ -64,6 +70,8 @@ void process_error(unsigned char state, double& error);  // 状态判断 + 误�
 void pid_calc(double error, double& left_speed, double& right_speed);  // 纯 PID 计算器，完全依据 error
 void pwm_ctrl(int motor, int val);
 void Init();
+bool is_left_state(unsigned char state);
+bool is_right_state(unsigned char state);
 
 void setup() {
 	// Serial.begin(9600);
@@ -86,7 +94,6 @@ void loop() {
 	// 与例程一致的 delay 机制：最外侧多停、次外侧次之
 	if (T) delay(OUTER_TURN_DELAY_MS);
 	if (G) delay(INNER_TURN_DELAY_MS);
-  delay(BASIC_DELAY_MS);
 }
 
 void Init() {
@@ -123,18 +130,24 @@ unsigned char get_sensor_state() {
 // error 通过引用输出；全丢线冲出赛道时沿用 last_state 编码，使 error 自带回拉方向
 void process_error(unsigned char state, double& error) {
 	// 脱线判断：连续两次落在最外侧 → 判定冲出赛道（与例程逻辑一致）
-	if ((prev_last_state == 0b01111 || prev_last_state == 0b00111) && (last_state == 0b01111)) {
+	if ((prev_last_state == 0b01111 || prev_last_state == 0b00111 || prev_last_state == 0b10111) && (last_state == 0b01111)) {
 		is_out_of_track = true;
-	} else if ((prev_last_state == 0b11110 || prev_last_state == 0b11100) && (last_state == 0b11110)) {
+	} else if ((prev_last_state == 0b11110 || prev_last_state == 0b11100 || prev_last_state == 0b11101) && (last_state == 0b11110)) {
 		is_out_of_track = true;
 	} else if (state != 0b11111) {
 		is_out_of_track = false;
-	}
+	} 
 
 	// 全部未压线（丢线 0b11111）：若已判定冲出赛道则沿用上次编码，否则回正(0b11011)
 	if (state == 0b11111) {
 		if (is_out_of_track) {
-			state = last_state;
+			if (is_left_state(last_state)) {
+				state = STATE_LOST_LEFT;
+			} else if (is_right_state(last_state)) {
+				state = STATE_LOST_RIGHT;
+			} else {
+				state = last_state;
+			}
 		} else {
 			state = 0b11011;
 		}
@@ -143,6 +156,7 @@ void process_error(unsigned char state, double& error) {
 	// 用 switch 直接对编码赋值误差与动态基速 m（沿用 3.0 权重体系派生的 a/b/c/d 梯度）
 	// 左侧压线为负、右侧压线为正，由外到内 |error| 递减；居中基速高、偏外基速低
 	switch (state) {
+		case STATE_LOST_LEFT: error = -ERROR_E; m = M_LOST; break;  // 左侧丢线保持
 		case 0b01111: error = -ERROR_D; m = M_OUTER;  break;  // 最左
 		case 0b00111: error = -ERROR_C; m = M_OUTER;  break;
 		case 0b10111: error = -ERROR_B; m = M_OUTER;  break;
@@ -152,6 +166,7 @@ void process_error(unsigned char state, double& error) {
 		case 0b11101: error = ERROR_B;  m = M_OUTER;  break;
 		case 0b11100: error = ERROR_C;  m = M_OUTER;  break;
 		case 0b11110: error = ERROR_D;  m = M_OUTER;  break;  // 最右
+		case STATE_LOST_RIGHT: error = ERROR_E; m = M_LOST; break;  // 右侧丢线保持
 		default:      error = 0;        m = M_CENTER; break;
 	}
 
@@ -168,6 +183,14 @@ void process_error(unsigned char state, double& error) {
 	last_state = state;
 }
 
+bool is_left_state(unsigned char state) {
+	return state == 0b01111 || state == 0b00111 || state == STATE_LOST_LEFT;
+}
+
+bool is_right_state(unsigned char state) {
+	return state == 0b11110 || state == 0b11100 || state == STATE_LOST_RIGHT;
+}
+
 // 纯 PID 计算器（PD）：完全依据 error 修改左右电机速度，无状态机、无寻线分支
 // 丢线时的回拉方向已由 process_error 沿用 last_state 编码、体现在 error 上
 void pid_calc(double error, double& left_speed, double& right_speed) {
@@ -177,6 +200,8 @@ void pid_calc(double error, double& left_speed, double& right_speed) {
 	double total_val = KP_CURVE * error + KD_CURVE * derror;
 	previous_error = error;
 
+	
+	
 	// 叠加动态基速 m：居中(直道)基速高、偏外(弯道)基速低
 	left_speed = (BASIC_SPEED + m) + total_val;
 	if (fabs(left_speed) < 20) {
@@ -228,4 +253,3 @@ void pwm_ctrl(int motor, int val) {
 	if (motor == 0) analogWrite(MOTOR_ENA, pwmValue);
 	else analogWrite(MOTOR_ENB, pwmValue);
 }
-
