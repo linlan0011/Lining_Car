@@ -1,179 +1,151 @@
-// 改进点
-// 1. 采用了分段式PID参数，直线小幅震荡情况下kp将非常小
 
-#include <math.h>
-
-#define SENS_0 A4  
-#define SENS_1 A3
-#define SENS_2 A2
-#define SENS_3 A1
-#define SENS_4 A5
-
-#define MOTORA 1  // left on the direction of car head
-#define MOTORB 0  // right
-#define MOTOR_ENA 10
-#define MOTOR_ENB 9
-#define MOTOR_N1 7
-#define MOTOR_N2 6
-#define MOTOR_N3 5
-#define MOTOR_N4 4
-
-#define FIRST_LEVEL_WEIGHT 1
-#define SECOND_LEVEL_WEIGHT 3
-
-#define BASIC_SPEED_LEFT 130  
-#define BASIC_SPEED_RIGHT 130  
-
-#define KP_CURVE 42
-#define KD_CURVE 40
-
-#define FIRST_CORRECT_SPEED 20
-#define SECOND_CORRECT_SPEED 235
-
-#define EASE_INDEX 0
-
-int sens[5] = { SENS_0, SENS_1, SENS_2, SENS_3, SENS_4 };
-double sensWeight[5] = { -SECOND_LEVEL_WEIGHT, -FIRST_LEVEL_WEIGHT, 0, FIRST_LEVEL_WEIGHT, SECOND_LEVEL_WEIGHT };
-
-void pwm_ctrl(int motor, int val);
-int get_sensor(int sensor);  // sensor output : 1 obstacled   0 not obstacled
-void pidControl();
-void Init();
+float Kp, Kd;                                 //pid弯道参数参数
+float error = 0, P = 0,  D = 0, PID_value = 0;  //pid直道参数
+float previous_error = 0, previous_I = 0;             //误差值
+static int initial_motor_speed = 193;                 //此处值为0-255的值，受电池电压影响，需要自己调试
+int A[5] = { 19, 18, 17, 16, 15 };
+const float I_MAX = 10.0;  // I项上限，根据实际情况调整
+float G=1;
+double L, R;
+float a, b, c, d, p, m;
+int ena = 5;
+int enb = 10;
+int T = 1;
+// 新增：保存状态的变量
+unsigned char last_temp = 0b11011;       // 上一次的传感器状态
+unsigned char prev_last_temp = 0b11011;  // 上上次的传感器状态
+bool is_out_of_track = false;            // 是否冲出赛道标志
 
 void setup() {
-	Init();
+  pinMode(6, OUTPUT);
+  pinMode(7, OUTPUT);
+  pinMode(8, OUTPUT);
+  pinMode(9, OUTPUT);
+
+  pinMode(ena, OUTPUT);
+  pinMode(enb, OUTPUT);
+
+  pinMode(A1, INPUT);
+  pinMode(A2, INPUT);
+  pinMode(A3, INPUT);
+  pinMode(A4, INPUT);
+  pinMode(A5, INPUT);
 }
 
 void loop() {
-  pidControl();
-}
-
-void Init() {
-	// set sensor pins
-	pinMode(SENS_0, INPUT);
-	pinMode(SENS_1, INPUT);
-	pinMode(SENS_2, INPUT);
-	pinMode(SENS_3, INPUT);
-	pinMode(SENS_4, INPUT);
-
-	// set motor pins
-	pinMode(MOTOR_ENA, OUTPUT);
-	pinMode(MOTOR_ENB, OUTPUT);
-	pinMode(MOTOR_N1, OUTPUT);
-	pinMode(MOTOR_N2, OUTPUT);
-	pinMode(MOTOR_N3, OUTPUT);
-	pinMode(MOTOR_N4, OUTPUT);
-
-	// set pwm initial status
-	pwm_ctrl(MOTORA, 0);
-	pwm_ctrl(MOTORB, 0);
+  Kp = 15.935;
+  Kd =78.58;  
+  m = 0;
+  a = 2.3, b = 5.5, c = 9.5, d = 10.3, p = 1;
+  trac_run();
 }
 
 
-int get_sensor(int sensor) {
-	return !digitalRead(sensor);
-}
-
-
-void pwm_ctrl(int motor, int val) {
-	
-	val = constrain(val, -255, 255);
-
-	int pwmValue = abs(val);  
-
-	
-	if (val > 0) {
-		
-		if (motor == 0) {
-			digitalWrite(MOTOR_N1, LOW);
-			digitalWrite(MOTOR_N2, HIGH);
-		} else {
-			digitalWrite(MOTOR_N3, LOW);
-			digitalWrite(MOTOR_N4, HIGH);
-		}
-
-	} else if (val < 0) {
-
-		if (motor == 0) {
-			digitalWrite(MOTOR_N1, HIGH);
-			digitalWrite(MOTOR_N2, LOW);
-		} else {
-			digitalWrite(MOTOR_N3, HIGH);
-			digitalWrite(MOTOR_N4, LOW);
-		}
-
-	} else {
-
-		if (motor == 0) {
-			digitalWrite(MOTOR_N1, LOW);
-			digitalWrite(MOTOR_N2, LOW);
-		} else {
-			digitalWrite(MOTOR_N3, LOW);
-			digitalWrite(MOTOR_N4, LOW);
-		}
-
-	}
-
-	if (motor == 0) analogWrite(MOTOR_ENA, pwmValue);
-	else analogWrite(MOTOR_ENB, pwmValue);
-}
-
-
-void pidControl() {
-    double error = 0;
-    static double last_error = 0;
-		int status = 0; // 0 on line , 1 lost line
-    static int last_status = 0;
-		int activeCount = 0;
-		static double ease = 1;
-
-    for (int i = 0; i < 5; i++) {
-        if (get_sensor(sens[i])) {
-            error += sensWeight[i];
-            activeCount++;
-        }
+void trac() {
+  unsigned char temp = 0b00000;  //临时变量用于新一轮采集
+  for (int i = 0; i < 5; i++)
+    temp |= digitalRead(A[i]) << i;  //轮询5个传感器输出，并将查询结果转换为编码形式
+  if ((prev_last_temp == 0b01111 || prev_last_temp == 0b00111) && (last_temp == 0b01111)) {
+    is_out_of_track = true;
+  } else if ((prev_last_temp == 0b11110 || prev_last_temp == 0b11100) && (last_temp == 0b11110)) {
+    is_out_of_track = true;
+  } else if (temp != 0b11111) {
+    is_out_of_track = false;
+  }
+  if (temp == 0b11111) {
+    if (is_out_of_track) {
+      temp = last_temp;
+    } else {
+      temp = 0b11011;
     }
+  }
 
-    if (activeCount == 0) status = 1;
-				
-		if (status == 0) {
-				
-				double derror = error - last_error;
-				
-				if (last_status == 1) { // 从丢线状态回到在线状态，才重置last_error，同时令这一次的derror为零(即放弃kd调节)
-						last_error = 0;
-						derror = 0;
-				}
+  switch (temp) {
+    case 0b01111: error = -d, m = 9; break;
+    case 0b00111: error = -c, m = 9; break;
+    case 0b10111: error = -b, m = 9; break;
+    case 0b10011: error = -a, m = 10; break;
+    case 0b11011: error = 0, m =11; break;
+    case 0b11001: error = a, m = 10; break;
+    case 0b11101: error = b, m = 9; break;
+    case 0b11100: error = c, m = 9; break;
+    case 0b11110: error = d, m = 9; break;
+    default: p = 0; break;
+  }
 
-				double total_val = KP_CURVE * error + KD_CURVE * derror;
+  // 更新状态
+  prev_last_temp = last_temp;
+  last_temp = temp;
+  if (temp == 0b01111 || temp == 0b11110 ) {
+    T = 0;
+  } else {
+    T = 1;
+  }
+  if (temp == 0b00111 || temp == 0b11100 ) {
+    G = 0;
+  } else {
+    G = 1;
+  }
+}
 
-				if (last_status == 1) ease = EASE_INDEX;
-				else ease = min(1.0, ease + 0.02);
+void pid() {
+  P = error;
+  I = I + error;
+  if (I > I_MAX) I = I_MAX;
+  else if (I < -I_MAX) I = -I_MAX;
 
-				double left_speed = ease * (BASIC_SPEED_LEFT + total_val);
-				double right_speed = ease * (BASIC_SPEED_RIGHT - total_val);
+  D = error - previous_error;
+  PID_value = (Kp * P) + (Ki * I) + (Kd * D);
+  previous_error = error;
+}
 
-				last_error = error;   
-				last_status = status;
+void trac_run() {
+  trac();
+  pid();
+  L = p * (initial_motor_speed + PID_value + m-10);
+  R = p * (initial_motor_speed - PID_value + m);
+  if (abs(L) > 255) L = L / abs(L) * 255;
+  if (abs(R) > 255) R = R / abs(R) * 255;
+  if (abs(L) == 0) L = 1;
+  if (abs(R) == 0) R = 1;
+  motor();
+}
 
-				pwm_ctrl(MOTORA, (int)left_speed);
-				pwm_ctrl(MOTORB, (int)right_speed);
+void motor() {
+  if (L > 0 && R > 0)
+    analogWrite(enb, L),
+      analogWrite(ena, R),
+      motordir(0, 1, 1, 0);
+  else if (-L > 0 && -R > 0)
+    analogWrite(enb, -L),
+      analogWrite(ena, -R),
+      motordir(1, 0, 0, 1);
+  else if (-L > 0 && R > 0)
+    analogWrite(enb, -L),
+      analogWrite(ena, R),
+      motordir(0, 1, 0, 1);
+  else if (L > 0 && -R > 0)
+    analogWrite(enb, L),
+      analogWrite(ena, -R),
+      motordir(1, 0, 1, 0);
+  else
+    motordir(0, 0, 0, 0);
 
-		}	else if (status == 1) {
+  
+  if(T==0){
+    delay(11.9);
+  }
+  if(G==0){
+    delay(3);
+  }
 
-				if (last_error > 0) {
-							// 原本偏左，左轮加速
-							pwm_ctrl(MOTORA, SECOND_CORRECT_SPEED);
-							pwm_ctrl(MOTORB, FIRST_CORRECT_SPEED);
-				} else if (last_error < 0) {
-							// 原本偏右
-							pwm_ctrl(MOTORA, FIRST_CORRECT_SPEED);
-							pwm_ctrl(MOTORB, SECOND_CORRECT_SPEED);
-				} else {
-							pwm_ctrl(MOTORA, 0.6 * BASIC_SPEED_LEFT);
-							pwm_ctrl(MOTORB, 0.6 * BASIC_SPEED_RIGHT);
-				}
-				// 不更新last_error
-				last_status = status;
-		}
+  delay(5);
+}
+
+void motordir(int out1, int out2, int out3, int out4)  //输入1 0，控制方向
+{
+  digitalWrite(6, out1);
+  digitalWrite(7, out2);
+  digitalWrite(8, out3);
+  digitalWrite(9, out4);
 }

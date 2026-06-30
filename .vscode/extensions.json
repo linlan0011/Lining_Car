@@ -1,0 +1,8 @@
+{
+  "recommendations": [
+    "ms-vscode.cpptools"
+  ],
+  "unwantedRecommendations": [
+    "vsciot-vscode.vscode-arduino"
+  ]
+}
