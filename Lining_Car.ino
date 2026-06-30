@@ -19,21 +19,27 @@
 
 // 误差四级梯度 a<b<c<d，由 3.0 权重体系派生（不用例程的 2.3/5.5/9.5/10.3）
 // a = 次内侧(最接近中线)，d = 最外侧；保证 |error| 由外到内递减、单调递增
-#define ERROR_A 2       
+#define ERROR_A 1       
 #define ERROR_B 4     
-#define ERROR_C 6        
-#define ERROR_D 8  
-#define ERROR_E 8.6
+#define ERROR_C 5        
+#define ERROR_D 7.5   
+#define ERROR_E 6.2  
 
-#define BASIC_SPEED 130  
+#define BASIC_SPEED 120  
 
 #define KP_CURVE 15
-#define KD_CURVE 10
+#define KD_CURVE 13
+
+#define OSC_DETECT_WINDOW_MS 200UL
+#define OSC_HOLD_MS 300UL
+#define OSC_BASE_SPEED 90
+#define OSC_KP 10
+#define OSC_KD 6
 
 // 转向延时（对应例程 T/G 机制）：命中最外侧/次外侧编码时额外延时，留出转向时间
 #define BASIC_DELAY_MS 0        // 基础延时
-#define OUTER_TURN_DELAY_MS 50  // 最外侧（T 命中）额外延时
-#define INNER_TURN_DELAY_MS 20    // 次外侧（G 命中）额外延时
+#define OUTER_TURN_DELAY_MS 10   // 最外侧（T 命中）额外延时
+#define INNER_TURN_DELAY_MS 10    // 次外侧（G 命中）额外延时
 
 // 动态基速 m（对应例程 m）：居中(直道)给高基速、越偏外(弯道)给低基速
 // 以 0 为基准的增量，叠加到 BASIC_SPEED 上
@@ -65,6 +71,11 @@ int m = M_CENTER;
 int T = 0;
 int G = 0;
 
+int last_osc_side = 0;
+int osc_flip_count = 0;
+unsigned long last_osc_flip_time = 0;
+unsigned long osc_until_time = 0;
+
 unsigned char get_sensor_state();
 void process_error(unsigned char state, double& error);  // 状态判断 + 误差/动态基速计算
 void pid_calc(double error, double& left_speed, double& right_speed);  // 纯 PID 计算器，完全依据 error
@@ -72,6 +83,9 @@ void pwm_ctrl(int motor, int val);
 void Init();
 bool is_left_state(unsigned char state);
 bool is_right_state(unsigned char state);
+int get_state_side(unsigned char state);
+void update_oscillation_detector(unsigned char state);
+bool is_oscillation_mode();
 
 void setup() {
 	// Serial.begin(9600);
@@ -94,6 +108,7 @@ void loop() {
 	// 与例程一致的 delay 机制：最外侧多停、次外侧次之
 	if (T) delay(OUTER_TURN_DELAY_MS);
 	if (G) delay(INNER_TURN_DELAY_MS);
+  	
 }
 
 void Init() {
@@ -130,13 +145,13 @@ unsigned char get_sensor_state() {
 // error 通过引用输出；全丢线冲出赛道时沿用 last_state 编码，使 error 自带回拉方向
 void process_error(unsigned char state, double& error) {
 	// 脱线判断：连续两次落在最外侧 → 判定冲出赛道（与例程逻辑一致）
-	if ((prev_last_state == 0b01111 || prev_last_state == 0b00111 || prev_last_state == 0b10111) && (last_state == 0b01111)) {
+	if ((prev_last_state == 0b01111 || prev_last_state == 0b00111 || prev_last_state == 0b10111) && (last_state == 0b01111 || last_state == 0b00111)) {
 		is_out_of_track = true;
-	} else if ((prev_last_state == 0b11110 || prev_last_state == 0b11100 || prev_last_state == 0b11101) && (last_state == 0b11110)) {
+	} else if ((prev_last_state == 0b11110 || prev_last_state == 0b11100 || prev_last_state == 0b11101) && (last_state == 0b11110 || last_state == 0b11100)) {
 		is_out_of_track = true;
 	} else if (state != 0b11111) {
 		is_out_of_track = false;
-	} 
+	}
 
 	// 全部未压线（丢线 0b11111）：若已判定冲出赛道则沿用上次编码，否则回正(0b11011)
 	if (state == 0b11111) {
@@ -177,6 +192,7 @@ void process_error(unsigned char state, double& error) {
   // Serial.print("state: ");
   // Serial.println(state, BIN);
 
+	update_oscillation_detector(state);
 
 	// 更新历史编码（last_state 为全局，供下一帧冲出判断与编码沿用）
 	prev_last_state = last_state;
@@ -191,23 +207,82 @@ bool is_right_state(unsigned char state) {
 	return state == 0b11110 || state == 0b11100 || state == STATE_LOST_RIGHT;
 }
 
+int get_state_side(unsigned char state) {
+	if (state == 0b01111 || state == 0b00111 || state == 0b10111 || state == 0b10011 || state == STATE_LOST_LEFT) {
+		return -1;
+	}
+	if (state == 0b11110 || state == 0b11100 || state == 0b11101 || state == 0b11001 || state == STATE_LOST_RIGHT) {
+		return 1;
+	}
+	return 0;
+}
+
+void update_oscillation_detector(unsigned char state) {
+	unsigned long now = millis();
+	int side = get_state_side(state);
+	if (side == 0) {
+		return;
+	}
+
+	if (last_osc_side == 0) {
+		last_osc_side = side;
+		osc_flip_count = 0;
+		last_osc_flip_time = now;
+		return;
+	}
+
+	if (side == last_osc_side) {
+		if (now - last_osc_flip_time > OSC_DETECT_WINDOW_MS) {
+			osc_flip_count = 0;
+			last_osc_flip_time = now;
+		}
+		return;
+	}
+
+	if (now - last_osc_flip_time <= OSC_DETECT_WINDOW_MS) {
+		osc_flip_count++;
+	} else {
+		osc_flip_count = 1;
+	}
+
+	last_osc_flip_time = now;
+	last_osc_side = side;
+
+	if (osc_flip_count >= 2) {
+		osc_until_time = now + OSC_HOLD_MS;
+	}
+}
+
+bool is_oscillation_mode() {
+	return millis() < osc_until_time;
+}
+
 // 纯 PID 计算器（PD）：完全依据 error 修改左右电机速度，无状态机、无寻线分支
 // 丢线时的回拉方向已由 process_error 沿用 last_state 编码、体现在 error 上
 void pid_calc(double error, double& left_speed, double& right_speed) {
 	static double previous_error = 0;
 
+	double dynamic_kp = KP_CURVE;
+	double dynamic_kd = KD_CURVE;
+	int dynamic_base_speed = BASIC_SPEED;
+	if (is_oscillation_mode()) {
+		dynamic_kp = OSC_KP;
+		dynamic_kd = OSC_KD;
+		dynamic_base_speed = OSC_BASE_SPEED;
+	}
+
 	double derror = error - previous_error;
-	double total_val = KP_CURVE * error + KD_CURVE * derror;
+	double total_val = dynamic_kp * error + dynamic_kd * derror;
 	previous_error = error;
 
 	
 	
 	// 叠加动态基速 m：居中(直道)基速高、偏外(弯道)基速低
-	left_speed = (BASIC_SPEED + m) + total_val;
+	left_speed = (dynamic_base_speed + m) + total_val;
 	if (fabs(left_speed) < 20) {
 		left_speed = left_speed > 0 ? 20 : -20;
 	}
-	right_speed = (BASIC_SPEED + m) - total_val;
+	right_speed = (dynamic_base_speed + m) - total_val;
 	if (fabs(right_speed) < 20) {
 		right_speed = right_speed > 0 ? 20 : -20;
 	}

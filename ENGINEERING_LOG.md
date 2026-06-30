@@ -1,4 +1,4 @@
-# Lining_Car_3.0 工程日志
+# Lining_Car_6.0 工程日志
 
 ## 2026-05-25
 
@@ -485,3 +485,44 @@
 
 - 按需要将参数恢复到上一条日志记录值。
 - 若需要回滚丢线判定放宽，将 `last_state` 条件恢复为只接受真实最外侧 `0b01111` / `0b11110`。
+
+### 修改 2：新增左右连续跳变防震荡模式
+
+- 基于当前 `Lining_Car_5.0` 新建 `Lining_Car_6.0`，沿用 5.0 的编码丢线逻辑和 PD 结构。
+- 新增左右跳变检测参数：
+  - `OSC_DETECT_WINDOW_MS 120UL`
+  - `OSC_HOLD_MS 300UL`
+- 新增防震荡模式参数：
+  - `OSC_BASE_SPEED 90`
+  - `OSC_KP 10`
+  - `OSC_KD 5`
+- 新增全局状态：
+  - `last_osc_side`
+  - `osc_flip_count`
+  - `last_osc_flip_time`
+  - `osc_until_time`
+- 新增辅助函数：
+  - `get_state_side(state)`：将当前编码映射为左偏 `-1`、右偏 `1`、居中/无效 `0`
+  - `update_oscillation_detector(state)`：统计短时间内左右翻转次数
+  - `is_oscillation_mode()`：判断当前是否处于防震荡模式
+- 左偏状态包含：
+  - `0b01111 / 0b00111 / 0b10111 / 0b10011 / STATE_LOST_LEFT`
+- 右偏状态包含：
+  - `0b11110 / 0b11100 / 0b11101 / 0b11001 / STATE_LOST_RIGHT`
+- 判定规则：
+  - 在 `120ms` 内连续出现两次左右方向翻转，即认为发生左右连续跳变。
+  - 一旦触发，进入 `300ms` 防震荡模式。
+  - 若防震荡期间仍继续跳变，重新刷新 `osc_until_time`。
+- `process_error()` 在完成编码到误差的映射后调用 `update_oscillation_detector(state)`，不改变原有丢线/在线编码判断。
+- `pid_calc()` 中新增动态参数切换：
+  - 正常模式：使用 `BASIC_SPEED / KP_CURVE / KD_CURVE`
+  - 防震荡模式：使用 `OSC_BASE_SPEED / OSC_KP / OSC_KD`
+- 目的：当出弯回直道或高速直道上出现左右来回甩动时，自动短时降基础速度并减小 PD 强度，避免蛇形继续放大；稳定后自动恢复正常参数。
+
+### 回滚方式
+
+- 删除 `OSC_DETECT_WINDOW_MS`、`OSC_HOLD_MS`、`OSC_BASE_SPEED`、`OSC_KP`、`OSC_KD`。
+- 删除 `last_osc_side`、`osc_flip_count`、`last_osc_flip_time`、`osc_until_time`。
+- 删除 `get_state_side()`、`update_oscillation_detector()`、`is_oscillation_mode()`。
+- 删除 `process_error()` 中对 `update_oscillation_detector(state)` 的调用。
+- 将 `pid_calc()` 恢复为统一使用 `BASIC_SPEED / KP_CURVE / KD_CURVE`。
