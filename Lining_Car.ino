@@ -1,151 +1,231 @@
+#include <math.h>
 
-float Kp, Kd;                                 //pid弯道参数参数
-float error = 0, P = 0,  D = 0, PID_value = 0;  //pid直道参数
-float previous_error = 0, previous_I = 0;             //误差值
-static int initial_motor_speed = 193;                 //此处值为0-255的值，受电池电压影响，需要自己调试
-int A[5] = { 19, 18, 17, 16, 15 };
-const float I_MAX = 10.0;  // I项上限，根据实际情况调整
-float G=1;
-double L, R;
-float a, b, c, d, p, m;
-int ena = 5;
-int enb = 10;
-int T = 1;
-// 新增：保存状态的变量
-unsigned char last_temp = 0b11011;       // 上一次的传感器状态
-unsigned char prev_last_temp = 0b11011;  // 上上次的传感器状态
-bool is_out_of_track = false;            // 是否冲出赛道标志
+#define SENS_0 A4
+#define SENS_1 A3
+#define SENS_2 A2
+#define SENS_3 A1
+#define SENS_4 A5
+
+#define MOTORA 1  // left on the direction of car head
+#define MOTORB 0  // right
+#define MOTOR_ENA 10
+#define MOTOR_ENB 9
+#define MOTOR_N1 7
+#define MOTOR_N2 6
+#define MOTOR_N3 5
+#define MOTOR_N4 4
+
+
+
+// 误差四级梯度 a<b<c<d，由 3.0 权重体系派生（不用例程的 2.3/5.5/9.5/10.3）
+// a = 次内侧(最接近中线)，d = 最外侧；保证 |error| 由外到内递减、单调递增
+#define ERROR_A 1.3         
+#define ERROR_B 2     
+#define ERROR_C 5        
+#define ERROR_D 5.8     
+
+#define BASIC_SPEED 110 // 100 
+
+#define KP_CURVE 15
+#define KD_CURVE 7
+
+// 转向延时（对应例程 T/G 机制）：命中最外侧/次外侧编码时额外延时，留出转向时间
+#define BASIC_DELAY_MS 0        // 基础延时
+#define OUTER_TURN_DELAY_MS 10   // 最外侧（T 命中）额外延时
+#define INNER_TURN_DELAY_MS 10    // 次外侧（G 命中）额外延时
+
+// 动态基速 m（对应例程 m）：居中(直道)给高基速、越偏外(弯道)给低基速
+// 以 0 为基准的增量，叠加到 BASIC_SPEED 上
+#define M_CENTER 10   // 0b11011 居中，直道最快
+#define M_INNER  0   // 次内侧 0b10011 / 0b11001
+#define M_OUTER  0    // 其余偏外编码
+
+int sens[5] = { SENS_4, SENS_3, SENS_2, SENS_1, SENS_0 };
+
+// 传感器状态编码：bit0..bit4 对应 sens[0..4]，1=未压线(读到高)，0=压线
+// bit0(sens[0]=SENS_0=A4) 为最左侧；0b01111(bit0=0,左侧压线) => error 为负 => 偏左
+// 与原 sensWeight[0]=-3 方向一致，亦与例程 0b01111->-d 自洽
+
+// 文件级全局：最近一次有效编码与上上次编码（对应例程 last_temp / prev_last_temp）
+// 全丢线冲出赛道时沿用 last_state 编码，使 error 自带回拉方向（不再需要寻线状态机）
+unsigned char last_state = 0b11011;
+unsigned char prev_last_state = 0b11011;
+bool is_out_of_track = false;
+
+// 动态基速增量（对应例程 m），在 process_error 的 switch 里随 error 一起设置
+int m = M_CENTER;
+
+// 例程 delay 机制使用的全局标志：T=最外侧命中，G=次外侧命中（1 表示命中）
+int T = 0;
+int G = 0;
+
+unsigned char get_sensor_state();
+void process_error(unsigned char state, double& error);  // 状态判断 + 误差/动态基速计算
+void pid_calc(double error, double& left_speed, double& right_speed);  // 纯 PID 计算器，完全依据 error
+void pwm_ctrl(int motor, int val);
+void Init();
 
 void setup() {
-  pinMode(6, OUTPUT);
-  pinMode(7, OUTPUT);
-  pinMode(8, OUTPUT);
-  pinMode(9, OUTPUT);
-
-  pinMode(ena, OUTPUT);
-  pinMode(enb, OUTPUT);
-
-  pinMode(A1, INPUT);
-  pinMode(A2, INPUT);
-  pinMode(A3, INPUT);
-  pinMode(A4, INPUT);
-  pinMode(A5, INPUT);
+	// Serial.begin(9600);
+  Init();
 }
 
 void loop() {
-  Kp = 15.935;
-  Kd =78.58;  
-  m = 0;
-  a = 2.3, b = 5.5, c = 9.5, d = 10.3, p = 1;
-  trac_run();
+	unsigned char state = get_sensor_state();
+
+	double error = 0;
+	process_error(state, error);
+
+	double left_speed = 0, right_speed = 0;
+	pid_calc(error, left_speed, right_speed);
+
+	// 电机控制：直接在主循环里执行
+	pwm_ctrl(MOTORA, (int)left_speed);
+	pwm_ctrl(MOTORB, (int)right_speed);
+
+	// 与例程一致的 delay 机制：最外侧多停、次外侧次之
+	if (T) delay(OUTER_TURN_DELAY_MS);
+	if (G) delay(INNER_TURN_DELAY_MS);
+  delay(BASIC_DELAY_MS);
 }
 
+void Init() {
+	// set sensor pins
+	pinMode(SENS_0, INPUT);
+	pinMode(SENS_1, INPUT);
+	pinMode(SENS_2, INPUT);
+	pinMode(SENS_3, INPUT);
+	pinMode(SENS_4, INPUT);
 
-void trac() {
-  unsigned char temp = 0b00000;  //临时变量用于新一轮采集
-  for (int i = 0; i < 5; i++)
-    temp |= digitalRead(A[i]) << i;  //轮询5个传感器输出，并将查询结果转换为编码形式
-  if ((prev_last_temp == 0b01111 || prev_last_temp == 0b00111) && (last_temp == 0b01111)) {
-    is_out_of_track = true;
-  } else if ((prev_last_temp == 0b11110 || prev_last_temp == 0b11100) && (last_temp == 0b11110)) {
-    is_out_of_track = true;
-  } else if (temp != 0b11111) {
-    is_out_of_track = false;
-  }
-  if (temp == 0b11111) {
-    if (is_out_of_track) {
-      temp = last_temp;
-    } else {
-      temp = 0b11011;
-    }
-  }
+	// set motor pins
+	pinMode(MOTOR_ENA, OUTPUT);
+	pinMode(MOTOR_ENB, OUTPUT);
+	pinMode(MOTOR_N1, OUTPUT);
+	pinMode(MOTOR_N2, OUTPUT);
+	pinMode(MOTOR_N3, OUTPUT);
+	pinMode(MOTOR_N4, OUTPUT);
 
-  switch (temp) {
-    case 0b01111: error = -d, m = 9; break;
-    case 0b00111: error = -c, m = 9; break;
-    case 0b10111: error = -b, m = 9; break;
-    case 0b10011: error = -a, m = 10; break;
-    case 0b11011: error = 0, m =11; break;
-    case 0b11001: error = a, m = 10; break;
-    case 0b11101: error = b, m = 9; break;
-    case 0b11100: error = c, m = 9; break;
-    case 0b11110: error = d, m = 9; break;
-    default: p = 0; break;
-  }
-
-  // 更新状态
-  prev_last_temp = last_temp;
-  last_temp = temp;
-  if (temp == 0b01111 || temp == 0b11110 ) {
-    T = 0;
-  } else {
-    T = 1;
-  }
-  if (temp == 0b00111 || temp == 0b11100 ) {
-    G = 0;
-  } else {
-    G = 1;
-  }
+	// set pwm initial status
+	pwm_ctrl(MOTORA, 0);
+	pwm_ctrl(MOTORB, 0);
 }
 
-void pid() {
-  P = error;
-  I = I + error;
-  if (I > I_MAX) I = I_MAX;
-  else if (I < -I_MAX) I = -I_MAX;
-
-  D = error - previous_error;
-  PID_value = (Kp * P) + (Ki * I) + (Kd * D);
-  previous_error = error;
+// 读 5 路传感器，转换为编码形式（参考例程：temp |= digitalRead(A[i]) << i）
+unsigned char get_sensor_state() {
+	unsigned char state = 0b00000;
+	for (int i = 0; i < 5; i++) {
+		state |= (digitalRead(sens[i]) ? 1 : 0) << i;
+	}
+	return state;
 }
 
-void trac_run() {
-  trac();
-  pid();
-  L = p * (initial_motor_speed + PID_value + m-10);
-  R = p * (initial_motor_speed - PID_value + m);
-  if (abs(L) > 255) L = L / abs(L) * 255;
-  if (abs(R) > 255) R = R / abs(R) * 255;
-  if (abs(L) == 0) L = 1;
-  if (abs(R) == 0) R = 1;
-  motor();
+// 误差处理函数：先做脱线判断（用上两次状态），再用 switch 直接对编码赋值误差与动态基速 m
+// error 通过引用输出；全丢线冲出赛道时沿用 last_state 编码，使 error 自带回拉方向
+void process_error(unsigned char state, double& error) {
+	// 脱线判断：连续两次落在最外侧 → 判定冲出赛道（与例程逻辑一致）
+	if ((prev_last_state == 0b01111 || prev_last_state == 0b00111) && (last_state == 0b01111)) {
+		is_out_of_track = true;
+	} else if ((prev_last_state == 0b11110 || prev_last_state == 0b11100) && (last_state == 0b11110)) {
+		is_out_of_track = true;
+	} else if (state != 0b11111) {
+		is_out_of_track = false;
+	}
+
+	// 全部未压线（丢线 0b11111）：若已判定冲出赛道则沿用上次编码，否则回正(0b11011)
+	if (state == 0b11111) {
+		if (is_out_of_track) {
+			state = last_state;
+		} else {
+			state = 0b11011;
+		}
+	}
+
+	// 用 switch 直接对编码赋值误差与动态基速 m（沿用 3.0 权重体系派生的 a/b/c/d 梯度）
+	// 左侧压线为负、右侧压线为正，由外到内 |error| 递减；居中基速高、偏外基速低
+	switch (state) {
+		case 0b01111: error = -ERROR_D; m = M_OUTER;  break;  // 最左
+		case 0b00111: error = -ERROR_C; m = M_OUTER;  break;
+		case 0b10111: error = -ERROR_B; m = M_OUTER;  break;
+		case 0b10011: error = -ERROR_A; m = M_INNER;  break;
+		case 0b11011: error = 0;        m = M_CENTER; break;  // 居中
+		case 0b11001: error = ERROR_A;  m = M_INNER;  break;
+		case 0b11101: error = ERROR_B;  m = M_OUTER;  break;
+		case 0b11100: error = ERROR_C;  m = M_OUTER;  break;
+		case 0b11110: error = ERROR_D;  m = M_OUTER;  break;  // 最右
+		default:      error = 0;        m = M_CENTER; break;
+	}
+
+	// 设置例程 delay 机制使用的 T/G 标志（与状态判断同处）
+	if (state == 0b01111 || state == 0b11110) T = 1; else T = 0;  // 最外侧
+	if (state == 0b00111 || state == 0b11100) G = 1; else G = 0;  // 次外侧
+
+  // Serial.print("state: ");
+  // Serial.println(state, BIN);
+
+
+	// 更新历史编码（last_state 为全局，供下一帧冲出判断与编码沿用）
+	prev_last_state = last_state;
+	last_state = state;
 }
 
-void motor() {
-  if (L > 0 && R > 0)
-    analogWrite(enb, L),
-      analogWrite(ena, R),
-      motordir(0, 1, 1, 0);
-  else if (-L > 0 && -R > 0)
-    analogWrite(enb, -L),
-      analogWrite(ena, -R),
-      motordir(1, 0, 0, 1);
-  else if (-L > 0 && R > 0)
-    analogWrite(enb, -L),
-      analogWrite(ena, R),
-      motordir(0, 1, 0, 1);
-  else if (L > 0 && -R > 0)
-    analogWrite(enb, L),
-      analogWrite(ena, -R),
-      motordir(1, 0, 1, 0);
-  else
-    motordir(0, 0, 0, 0);
+// 纯 PID 计算器（PD）：完全依据 error 修改左右电机速度，无状态机、无寻线分支
+// 丢线时的回拉方向已由 process_error 沿用 last_state 编码、体现在 error 上
+void pid_calc(double error, double& left_speed, double& right_speed) {
+	static double previous_error = 0;
 
-  
-  if(T==0){
-    delay(11.9);
-  }
-  if(G==0){
-    delay(3);
-  }
+	double derror = error - previous_error;
+	double total_val = KP_CURVE * error + KD_CURVE * derror;
+	previous_error = error;
 
-  delay(5);
+	// 叠加动态基速 m：居中(直道)基速高、偏外(弯道)基速低
+	left_speed = (BASIC_SPEED + m) + total_val;
+	if (fabs(left_speed) < 20) {
+		left_speed = left_speed > 0 ? 20 : -20;
+	}
+	right_speed = (BASIC_SPEED + m) - total_val;
+	if (fabs(right_speed) < 20) {
+		right_speed = right_speed > 0 ? 20 : -20;
+	}
 }
 
-void motordir(int out1, int out2, int out3, int out4)  //输入1 0，控制方向
-{
-  digitalWrite(6, out1);
-  digitalWrite(7, out2);
-  digitalWrite(8, out3);
-  digitalWrite(9, out4);
+void pwm_ctrl(int motor, int val) {
+
+	val = constrain(val, -255, 255);
+
+	int pwmValue = abs(val);
+
+	if (val > 0) {
+
+		if (motor == 0) {
+			digitalWrite(MOTOR_N1, LOW);
+			digitalWrite(MOTOR_N2, HIGH);
+		} else {
+			digitalWrite(MOTOR_N3, LOW);
+			digitalWrite(MOTOR_N4, HIGH);
+		}
+
+	} else if (val < 0) {
+
+		if (motor == 0) {
+			digitalWrite(MOTOR_N1, HIGH);
+			digitalWrite(MOTOR_N2, LOW);
+		} else {
+			digitalWrite(MOTOR_N3, HIGH);
+			digitalWrite(MOTOR_N4, LOW);
+		}
+
+	} else {
+
+		if (motor == 0) {
+			digitalWrite(MOTOR_N1, LOW);
+			digitalWrite(MOTOR_N2, LOW);
+		} else {
+			digitalWrite(MOTOR_N3, LOW);
+			digitalWrite(MOTOR_N4, LOW);
+		}
+	}
+
+	if (motor == 0) analogWrite(MOTOR_ENA, pwmValue);
+	else analogWrite(MOTOR_ENB, pwmValue);
 }
+
