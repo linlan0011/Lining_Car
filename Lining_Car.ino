@@ -1,5 +1,5 @@
-
-// 1. 增加了丢线到在线机制
+// 改进点
+// 1. 采用了分段式PID参数，直线小幅震荡情况下kp将非常小
 
 #include <math.h>
 
@@ -24,11 +24,13 @@
 #define BASIC_SPEED_LEFT 130  
 #define BASIC_SPEED_RIGHT 130  
 
-#define KP 38
-#define KD 70
+#define KP_CURVE 48
+#define KD_CURVE 40
+#define KP_STRAIGHT 30
+#define KD_STRAIGHT 20
 
-#define FIRST_CORRECT_SPEED BASIC_SPEED_RIGHT - SECOND_LEVEL_WEIGHT * KP
-#define SECOND_CORRECT_SPEED BASIC_SPEED_RIGHT + SECOND_LEVEL_WEIGHT * KP
+#define FIRST_CORRECT_SPEED 10
+#define SECOND_CORRECT_SPEED 230
 
 #define EASE_INDEX 0.1
 
@@ -128,6 +130,9 @@ void pidControl() {
     static int last_status = 0;
 		int activeCount = 0;
 		static double ease = 1;
+    double dynamic_KP = KP_CURVE;
+    double dynamic_KD = KD_CURVE;
+
 
     for (int i = 0; i < 5; i++) {
         if (get_sensor(sens[i])) {
@@ -146,8 +151,16 @@ void pidControl() {
 						last_error = 0;
 						derror = 0;
 				}
-			
-				double total_val = KP * error + KD * derror;
+
+        if (abs(error) <= FIRST_LEVEL_WEIGHT) { // 判断为直道
+            dynamic_KP = KP_STRAIGHT;
+            dynamic_KD = KD_STRAIGHT;
+        } else {
+            dynamic_KP = KP_CURVE;
+            dynamic_KD = KD_CURVE;
+        }
+
+				double total_val = dynamic_KP * error + dynamic_KD * derror;
 
 				if (last_status == 1) ease = EASE_INDEX;
 				else ease = min(1.0, ease + 0.02);
@@ -175,7 +188,7 @@ void pidControl() {
 							pwm_ctrl(MOTORA, 0.6 * BASIC_SPEED_LEFT);
 							pwm_ctrl(MOTORB, 0.6 * BASIC_SPEED_RIGHT);
 				}
-					// 不更新last_error
-					last_status = status;
+				// 不更新last_error
+				last_status = status;
 		}
 }
